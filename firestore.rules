@@ -1,0 +1,222 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {uid} (matches Firebase Auth UID)
+    // Fields:
+    //   - name: string (required, mutable by owner, 1-100 chars)
+    //   - email: string (required, immutable, valid email format or empty string, max 254 chars)
+    //   - role: string (required, immutable, 'citizen' | 'admin'; must be 'citizen' on client create)
+    //   - createdAt: timestamp (required, immutable, must equal request.time on create)
+    //
+    // Collection: issues
+    // Document ID: {issueId} (auto-generated Firestore document ID)
+    // Fields:
+    //   - trackingId: string (required, immutable, 1-32 chars)
+    //   - title: string (required, immutable, 1-200 chars)
+    //   - description: string (required, immutable, 1-5000 chars)
+    //   - category: string (required, immutable, 1-100 chars)
+    //   - status: string (required, 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved')
+    //   - location: map (required, immutable, { address: string (1-500 chars) })
+    //   - imageData: string (required, immutable, empty string or base64 data URL under ~350KB, max 500000 chars)
+    //   - createdBy: string (required, immutable, must equal request.auth.uid on create, 1-128 chars)
+    //   - reporterName: string (required, immutable, 1-150 chars)
+    //   - upvotes: int (required, >= 0, must be 0 on create, +/- 1 on upvote/unvote)
+    //   - upvotedBy: list (required, list of uid strings, max 10000 entries, [] on create)
+    //   - adminNote: string (required, '' on create, mutable by admin, max 2000 chars)
+    //   - createdAt: timestamp (required, immutable, must equal request.time on create)
+    //   - updatedAt: timestamp (required, must equal request.time on create and admin update)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the document path
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Check if the authenticated user has the 'admin' role in their user profile
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Verify required fields exist on the incoming document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Verify no extraneous/unknown fields exist on the incoming document
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length bounds
+    function validStringLength(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate that a map contains only allowed keys
+    function isValidMap(mapData, allowedKeys) {
+      return mapData is map && mapData.keys().hasOnly(allowedKeys);
+    }
+
+    // Ensure specified fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasRequiredFields(['name', 'email', 'role', 'createdAt']) &&
+        hasOnlyAllowedFields(['name', 'email', 'role', 'createdAt']) &&
+        validStringLength(data.name, 1, 100) &&
+        data.email is string &&
+        data.email.size() <= 254 &&
+        (data.email == '' || isValidEmail(data.email)) &&
+        data.role in ['citizen', 'admin'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidIssue(data) {
+      return hasRequiredFields([
+          'trackingId', 'title', 'description', 'category', 'status',
+          'location', 'imageData', 'createdBy', 'reporterName',
+          'upvotes', 'upvotedBy', 'adminNote', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'trackingId', 'title', 'description', 'category', 'status',
+          'location', 'imageData', 'createdBy', 'reporterName',
+          'upvotes', 'upvotedBy', 'adminNote', 'createdAt', 'updatedAt'
+        ]) &&
+        validStringLength(data.trackingId, 1, 32) &&
+        validStringLength(data.title, 1, 200) &&
+        validStringLength(data.description, 1, 5000) &&
+        validStringLength(data.category, 1, 100) &&
+        data.status in ['Submitted', 'Under Review', 'In Progress', 'Resolved'] &&
+        isValidMap(data.location, ['address']) &&
+        data.location.keys().hasAll(['address']) &&
+        validStringLength(data.location.address, 1, 500) &&
+        validStringLength(data.imageData, 0, 500000) &&
+        validStringLength(data.createdBy, 1, 128) &&
+        validStringLength(data.reporterName, 1, 150) &&
+        data.upvotes is int &&
+        data.upvotes >= 0 &&
+        data.upvotedBy is list &&
+        data.upvotedBy.size() <= 10000 &&
+        validStringLength(data.adminNote, 0, 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validate atomic upvote or unvote by an authenticated user
+    function isValidUpvoteUpdate() {
+      let uid = request.auth.uid;
+      let oldList = resource.data.upvotedBy;
+      let newList = request.resource.data.upvotedBy;
+      let oldCount = resource.data.upvotes;
+      let newCount = request.resource.data.upvotes;
+
+      let isAddingVote = !(uid in oldList) &&
+        (uid in newList) &&
+        newList.size() == oldList.size() + 1 &&
+        newList.hasAll(oldList) &&
+        newCount == oldCount + 1;
+
+      let isRemovingVote = (uid in oldList) &&
+        !(uid in newList) &&
+        newList.size() == oldList.size() - 1 &&
+        oldList.hasAll(newList) &&
+        newCount == oldCount - 1;
+
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upvotes', 'upvotedBy']) &&
+        (isAddingVote || isRemovingVote);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      // Owner or admin can read user profiles
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Owner can create their own profile ONLY with role 'citizen' and server timestamp
+      allow create: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.role == 'citizen' &&
+        request.resource.data.createdAt == request.time;
+
+      // Owner can update ONLY their name; email, role, and createdAt are immutable
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        areImmutableFieldsUnchanged(['email', 'role', 'createdAt']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']);
+
+      // Disallow client-side deletion of user profiles
+      allow delete: if false;
+    }
+
+    match /issues/{issueId} {
+      // Public read access so /feed and /track/:trackingId work without logging in
+      allow read: if true;
+
+      // Authenticated users can create issues with initial defaults enforced
+      allow create: if isAuthenticated() &&
+        isValidIssue(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.status == 'Submitted' &&
+        request.resource.data.upvotes == 0 &&
+        request.resource.data.upvotedBy == [] &&
+        request.resource.data.adminNote == '' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+
+      // Authenticated users can upvote/unvote atomically, OR admins can update status/adminNote/updatedAt
+      allow update: if isValidIssue(request.resource.data) && (
+        (isAuthenticated() && isValidUpvoteUpdate()) ||
+        (
+          isAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']) &&
+          request.resource.data.updatedAt == request.time
+        )
+      );
+
+      // Issue creator can delete their own issue while its status is still 'Submitted'
+      allow delete: if isAuthenticated() &&
+        resource.data.createdBy == request.auth.uid &&
+        resource.data.status == 'Submitted';
+    }
+
+    // Default deny all other reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

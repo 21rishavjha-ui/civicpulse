@@ -1,0 +1,10 @@
+node_modules
+dist
+.env
+.env.local
+.env.*.local
+*serviceAccount*.json
+civicpulse-portal-2026-*.json
+.firebase
+firebase-debug.log
+firestore-debug.log
